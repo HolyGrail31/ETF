@@ -1,0 +1,510 @@
+---
+工业级A股量化交易系统通用防御手册
+
+这是基于你当前这套系统提炼的，可直接迁移到任何新策略的工程守则。
+
+---
+
+### 模块一：持久化与状态安全
+
+**守则1：原子写入，绝不裸写**
+
+任何需要持久化的状态文件，必须走"写临时文件 → fsync刷盘 → os.replace原子替换"三步，同时保留 `.bak` 备份。裸写 `open(path, 'w')` 在断电或进程崩溃的瞬间会产生空文件或半写文件，导致状态归零。
+
+```python
+# 禁止
+with open('state.json', 'w') as f:
+    json.dump(data, f)
+
+# 必须
+atomic_write_json('state.json', data)  # 你的utils.py已实现
+```
+
+**守则2：三级降级读取**
+
+读取任何持久化文件，必须遵循"主文件 → .bak备份 → 硬编码默认值"的三级降级链，不能直接 `json.load` 而不做异常处理。
+
+**守则3：状态文件按时效性分类设计**
+
+| 文件类型 | 命名规则 | 用途 |
+|---|---|---|
+| 当日隔离型 | `record_YYYYMMDD.json` | 防跨日污染，自动归零 |
+| 跨日持续型 | `state.json` | 需要跨交易日记忆的状态 |
+| 盘前缓存型 | `pool_YYYYMMDD.csv` | 非关键数据，允许重建 |
+
+---
+
+### 模块二：订单状态机管理
+
+**守则4：永远不要假设订单已成交**
+
+`order_stock_async` 返回 `seq > 0` 只代表QMT本地接收了请求，不代表券商已成交。真实成交必须通过 `on_stock_trade` 回调或轮询 `query_stock_orders` 确认。
+
+**守则5：废单必须有回收机制**
+
+任何写入"已买入"记录的操作，都必须配套废单回收路径。废单不回收，名额永久占用。你的系统实现了双通道感知：
+
+```
+通道1: on_order_error.stock_code（首选）
+通道2: on_order_error.order_remark（兜底，下单时传入code）
+通道3: 启动时持仓比对对账（_startup_reconcile_stale_buys）
+```
+
+**守则6：订单终态判定必须完整**
+
+A股QMT订单的非活跃终态是固定的四个状态码：`53(已成)` `54(已撤)` `55(部撤)` `56(废单)`。凡是需要"跳过已完成订单"的逻辑，必须对这四个状态做完整枚举，不能用 `status >= 53` 等偷懒写法（因为状态码不保证连续）。
+
+---
+
+### 模块三：资金安全
+
+**守则7：仓位锚定于总资产，不能锚定于可用现金**
+
+```python
+# 错误：随盘中卖出释放的现金动态变化，导致后买的仓位越来越大
+budget_per_stock = available_cash / remaining_slots
+
+# 正确：全天固定天花板，防止资金集中度失控
+standard_budget = total_asset * strategy_exposure / top_n
+current_budget = min(standard_budget, available_cash)
+```
+
+**守则8：下单前必须核算真实冻结成本**
+
+券商冻结的是"委托数量 × 委托价格 × (1 + 佣金率)"，不是市值。必须按挂单价而非现价计算，否则available_cash扣减错误，可能超额下单。
+
+```python
+cost = volume * order_price * 1.0003  # ✅ Python乘法运算符
+if available_cash < cost:
+    continue
+available_cash -= cost
+```
+
+**守则9：实际成交价与委托价的偏差应被记录，用于策略迭代**
+
+滑点 = 实际成交价与下单时的意向价之差。由于 on_stock_trade 回调的 XtTrade 对象不携带原始委托价，必须在下单时主动存储意向价，再在回调中比对。
+
+# 第一步：下单时将意向价写入内存缓存（以 order_remark 或 seq 为 key）
+pending_order_prices: dict[int, float] = {}  # seq → 意向价
+
+seq = xt_trader.order_stock_async(
+    account, code,
+    xtconstant.STOCK_BUY,
+    volume,
+    xtconstant.FIX_PRICE,
+    round(intended_price, 2),
+    strategy_name,
+    order_remark
+)
+if seq > 0:
+    pending_order_prices[seq] = round(intended_price, 2)
+
+# 第二步：on_stock_trade 回调中比对滑点
+def on_stock_trade(self, trade):
+    # trade.traded_price  ← 实际成交价（XtTrade 确认字段）
+    # trade.traded_volume ← 实际成交量（XtTrade 确认字段）
+    # trade.offset_flag   ← 48买/49卖（XtTrade 确认字段）
+
+    # 通过 order_id 反查意向价（若存储的是 seq，需在 on_stock_order 中建立 seq→sysid 映射）
+    # 简化方案：直接在 order_remark 中写入意向价字符串
+    # order_remark 格式示例: "momentum_strategy|10.52"
+    try:
+        parts = (trade.order_remark or '').split('|')
+        if len(parts) >= 2:
+            intended_price = float(parts[1])
+            slippage = trade.traded_price - intended_price
+            slippage_bps = slippage / intended_price * 10000
+            logger.info(
+                f"[滑点] {trade.stock_code} "
+                f"意向价{intended_price:.2f} 成交价{trade.traded_price:.2f} "
+                f"滑点{slippage:+.4f}元({slippage_bps:+.1f}bps) "
+                f"方向{'买' if trade.offset_flag==48 else '卖'}"
+            )
+    except (ValueError, IndexError):
+        pass
+
+
+---
+
+
+
+```
+### 模块四：风控主循环健壮性
+
+**守则10：风控主循环中禁止任何阻塞操作**
+
+3秒心跳的风控循环是整个系统的生命线。任何可能长时间阻塞的操作都不能放在这里：
+
+| 禁止放入风控循环 | 原因 |
+|---|---|
+| `ThreadPoolExecutor` 外部线程超时 | 孤儿线程堆积，挤爆IPC通道 |
+| 同步网络请求（requests.get等） | 单次超时可达30秒 |
+| 大量数据下载 | 应放在盘前Phase1 |
+| 板块清洗流水线 | 计算量大，应放在低频循环 |
+
+**守则11：单股异常隔离，绝不连累其他持仓**
+
+风控持仓遍历中，每一只股票必须在独立的 `try/except` 中处理，捕获异常后 `continue` 跳到下一只，绝不允许一只股票的数据异常导致整个风控循环中断。
+
+**守则12：QMT查询返回None和返回空列表，必须分开处理**
+
+```python
+positions = query_stock_positions(account)
+
+if positions is None:
+    return  # API异常，跳过本轮，下轮重试
+
+if len(positions) == 0:
+    # 真实空仓，执行清理逻辑（清除TSL状态等）
+    return
+```
+两者混淆会导致空仓时不清理幽灵状态，或API异常时误触发清仓逻辑。
+
+---
+
+### 模块五：T+1与持仓状态机
+
+**守则13：T+0持仓必须能追踪但不能卖出**
+
+当日买入的股票 `m_nCanUseVolume = 0`，但价格在实时变动，TSL峰值追踪必须对T+0持仓同样有效，否则当日高点不被记录，隔日开盘回撤时TSL基准错误。
+
+```python
+# 先做峰值追踪（无视available_vol）
+if last_price > peak_price:
+    update_peak()
+
+# 再做T+0拦截（不可卖出）
+if available_vol <= 0:
+    continue
+```
+
+**守则14：跨日持仓的TSL状态清理时机**
+
+TSL状态中若出现"已不在持仓中的代码"（被卖出后回调未清理），必须在风控循环末尾定期清理，防止幽灵状态无限累积：
+
+```python
+held_codes = {p.stock_code for p in positions if p.m_nVolume > 0}
+stale = [c for c in tsl_states if c not in held_codes]
+for c in stale:
+    del tsl_states[c]
+```
+
+---
+
+### 模块六：盘中重启恢复
+
+**守则15：盘中重启必须走极速恢复路径**
+
+正常盘前流程包含"下载历史数据"等耗时操作，盘中重启不能走这条路，否则风控上线可能需要10分钟，这段时间持仓完全裸奔。必须有独立的快速恢复路径：
+
+```
+检测到当前时间 > 开盘时间 → 跳过数据下载 → 直接加载今日缓存池
+→ 极速重订阅Tick → 重建内存缓存 → 直接进入风控循环
+目标：30秒内让止损防线上线
+```
+
+**守则16：重启后的"幽灵买入记录"必须对账清理**
+
+程序崩溃的瞬间，可能刚好处于"买入委托已发出，但废单回调尚未收到"的状态。重启后这条记录会永久占用名额。必须在启动时做一次持仓比对对账：bought列表中，既无持仓又无活跃挂单的代码，视为废单幽灵，清除并回收名额。
+
+---
+
+### 模块七：数据质量防御
+
+**守则17：行情数据必须做有效性校验，不能直接使用**
+
+```python
+# 以下几种情况必须跳过，不能参与计算
+if last_price <= 0: continue      # 停牌/未开市
+if last_close <= 0: continue      # 昨收缺失
+if cost_price == 0: continue      # 建仓成本异常
+if volume == 0: continue          # 一字板无法计算量比
+```
+
+**守则18：价格精度必须截断，不能四舍五入**
+
+```python
+# 错误：四舍五入可能超过涨跌停价
+price = round(raw_price, 2)
+
+# 正确：向下截断，确保不超过涨停价
+price = math.floor(raw_price * 100) / 100.0
+```
+
+**守则19：VWAP量纲容错**
+
+QMT的 `amount`（成交额）单位是元，`volume`（成交量）单位有时是股有时是手，直接相除可能得到虚高的VWAP。必须做合理性校验：
+
+```python
+vwap = amount / volume
+if vwap > last_price * 10:   # 单位是手，修正
+    vwap = vwap / 100.0
+```
+
+---
+
+### 模块八：选股与下单的时间窗口管理
+
+**守则20：选股时间窗口必须硬截止，不能软退出**
+
+开盘后的极速窗口（如9:30-9:55）是策略的核心战场，必须用硬性时间判断截止选股，超时后选股引擎完全静默，只保留风控循环。"让它自然停"不是工业级做法。
+
+**守则21：连续下单之间必须有冷却间隔**
+
+```python
+if seq > 0:
+    time.sleep(0.3)  # 防止密集连发触发券商流控
+```
+
+不加冷却的高频连发可能被券商网关判定为恶意刷单并封禁账号。
+
+---
+
+### 建议的文档结构
+
+基于以上内容，建议你整理成如下结构的工程手册，供新策略直接引用：
+
+```
+《A股量化交易系统工程守则》
+
+第一章：持久化安全（守则1-3）
+第二章：订单生命周期管理（守则4-6）
+第三章：资金风控（守则7-9）
+第四章：风控主循环设计（守则10-12）
+第五章：T+1状态机（守则13-14）
+第六章：崩溃恢复与幂等性（守则15-16）
+第七章：数据质量防御（守则17-19）
+第八章：时间窗口与流控（守则20-21）
+
+附录A：QMT订单状态码速查表
+附录B：config.json字段说明模板
+附录C：atomic_write_json / safe_load_json 通用工具代码
+```
+
+附录C的两个工具函数是完全通用的，任何新策略直接复制 `utils.py` 即可使用，零改动。
+
+
+
+
+我觉得你这个工业级量化交易系统通用防御手册写的非常好，我非常满意，谢谢你。那么你这套防御手册是针对我这套策略包含的逻辑写出来的，对吧？我还想让你写一个，就是我这套逻辑不包含的一些策略，通用防御手册。啊，有没有其他的，当然不要过度防御啊，就是说通用的，记住通用两个字，通用防御手册。啊，在我这套策略中不包含的逻辑。也可以给我其他的策略，进行一些建议，或者说进行一些防御，好吧？不要过度，好吧？然后请你尽可能列举出来，谢谢，请开始。但是不要无中生有，不要信口雌黄，对吧？要符合这个 A 股量化交易逻辑的一些通用的一些防御逻辑，好吧？
+
+
+
+
+---
+
+## A股量化交易系统通用防御手册（补充篇）
+
+**定义范围：以下所有守则，均为你当前策略代码中未涵盖、但在A股实盘中真实存在的风险点。每一条均有实际场景支撑，无过度防御内容。**
+
+---
+
+### 模块一：除权除息陷阱
+
+**守则1：持仓股票发生除权除息时，TSL峰值状态必须主动失效**
+
+这是你当前系统存在的一个真实盲区。A股上市公司在分红、送股、配股时，股价会在除权日跳空下调。你的 `tsl_state.json` 里记录的 `peak_price` 是除权前的历史高价，除权后股价天然低于这个值，会**立即触发TSL止盈误卖**，或 `cost_price` 变化导致 `profit_rate` 计算失真。
+
+```
+示例：
+建仓成本10元，TSL峰值记录12元，dynamic_sl=11.80元
+公司10送10，除权后股价从12元变为6元
+→ lastPrice(6.00) ≤ dynamic_sl(11.80) → 立即触发TSL误卖
+→ 实际你没有亏损，但被强制清仓
+```
+
+**应对方法（两选一）：**
+
+方案A（简单）：在启动对账时，比较本地 `peak_price` 与当前 `lastClose`，若 `peak_price > lastClose * 1.5`，判定为除权事件，主动清除该股TSL状态，重新初始化。
+
+方案B（精确）：（替代方案，避免依赖未确认字段）：在每次写入 tsl_state.json 时记录写入日期，启动时若检测到 peak_price > lastClose * 1.5 则判定为疑似除权，自动清除重建。lastClose 字段已在 API 文档中确认（tick['lastClose']）。
+
+
+```python
+# 启动时检查除权（无需 ExRightDate 字段）
+def check_ex_rights_on_startup(tsl_states, xtdata):
+    for code, tsl in list(tsl_states.items()):
+        peak = tsl.get('peak_price', 0)
+        if peak <= 0:
+            continue
+        tick = xtdata.get_full_tick([code]).get(code)
+        if not tick:
+            continue
+        last_close = tick.get('lastClose', 0)
+        if last_close <= 0:
+            continue
+        # 昨收相对峰值跌超33%，疑似除权（10送10 → 股价折半）
+        if peak > last_close * 1.5:
+            logger.warning(
+                f"{code} 疑似除权：TSL峰值{peak:.2f}，昨收{last_close:.2f}，"
+                f"清除TSL状态重新初始化"
+            )
+            del tsl_states[code]
+---
+
+
+**守则2：除权后的持仓成本基准不可信赖**
+
+QMT返回的 `pos.m_dOpenPrice`（建仓均价）在除权后会被券商系统自动调整，但调整时间点不固定（有时当日，有时次日），导致风控计算出现短暂的 `profit_rate` 跳变。
+
+应对：对于持仓超过1个交易日的股票，`profit_rate` 出现绝对值超过20%的异常跳变时，先跳过本轮风控，等待数据稳定，不要在跳变瞬间下单。
+
+---
+
+### 模块二：停牌与复牌管理
+
+**守则3：停牌股必须在风控循环中明确跳过，而不是依赖Tick数据为空**
+
+IsTrading 字段未在API文档中确认，改用 Tick 数据的组合特征检测停牌，所用字段均已确认：
+```python
+ # 停牌检测：使用已确认的 tick 字段
+tick = xtdata.get_full_tick([code]).get(code)
+if tick:
+    last_price  = tick.get('lastPrice', 0)
+    last_close  = tick.get('lastClose', 0)
+    last_volume = tick.get('volume', 0)    # 当日累计成交量
+
+    # 停牌特征：当日零成交 且 现价等于昨收（价格冻结）
+    is_suspended = (
+        last_volume == 0
+        and last_price > 0
+        and abs(last_price - last_close) < 0.001
+    )
+    if is_suspended:
+        logger.info(f"{code} 疑似停牌（零成交且价格冻结），跳过本轮风控")
+        continue
+---
+**守则4：复牌首日不建仓、不参与常规风控**
+
+复牌股当日走势极度不确定，量比、VWAP、均线等指标全部失效（因为停牌期间数据断档）。建议在策略层直接过滤"上市或复牌不足N个交易日"的标的。
+
+---
+
+### 模块三：部分成交处理
+
+**守则5：异步下单后必须处理部分成交场景**
+
+你当前系统在 `seq > 0` 后，将整个委托数量 `volume` 的预估成本从 `available_cash` 中扣减。但实际可能只成交了一半（部分成交状态码52），剩余委托仍挂在队列中冻结资金。
+
+这会导致：
+```
+委托买入A股 10000元，实际成交5000元，另5000冻结
+→ 本地 available_cash 扣减了10000
+→ 下一只股票预算计算时，可用资金被低估
+→ 可能跳过本可以买入的标的
+```
+
+应对：这在A股开盘初期（集合竞价后）极为常见。如果你的策略对仓位精度要求不高，现有逻辑可以接受（保守计算，不会超买）。如果需要精确，可在下单后轮询 `query_stock_orders` 确认实际成交量。
+
+---
+
+### 模块四：账户基准漂移
+
+**守则6：总资产大幅变化时，standard_budget必须重新锚定**
+
+你的分仓公式 `standard_budget = total_asset × exposure / top_n` 在 `execute_buy` 的那一刻计算并固定。但如果一天内发生了大额出入金（比如你从券商账户转入或转出资金），这个基准会失准。
+
+实际影响：盘中追加入金不会被当日策略感知，新资金在今日剩余时间内不会被纳入分仓计算。这不是Bug，是边界行为，你需要知道这个限制。
+
+---
+
+### 模块五：多策略/多账户竞态
+
+**守则7：同一QMT账户绝不能同时运行两个策略实例**
+
+如果你未来同时运行两套策略，两个进程操作同一个账户，会发生：
+- `available_cash` 双方各自计算，互不知情，合计超买
+- `trade_record.json` 被两个进程并发写入，原子写入在单进程内安全，但多进程会产生写冲突
+
+应对：在 `Start_RealBot.bat` 中已有 `taskkill` 清场，保证单实例运行。未来新策略也必须沿用这个机制。不同策略对应不同QMT账户，是最干净的隔离方式。
+
+---
+
+### 模块六：配置热加载
+
+**守则8：高频参数应支持运行时动态读取，无需重启**
+
+你的当前系统在 `phase2_intraday_loop` 中，部分参数（如 `stop_loss_pct`、`enable_eod_liquidation`）是**每轮循环动态从 `self.config` 读取**的，修改config.json后重启即生效。但 `self.config` 本身是**启动时一次性加载**的，盘中修改config.json并不会被感知。
+
+实际影响：盘中你想调整止损线，必须重启程序，触发盘中极速恢复路径。这是可以接受的，但如果未来需要盘中免重启调参，需要将 `_load_config` 放入循环中定期重读。
+
+---
+
+### 模块七：滑点与成本追踪
+
+**守则9：实际成交价与委托价的偏差应被记录，用于策略迭代**
+
+你的系统目前只记录"委托已报"（`seq > 0`），实际成交价通过 `on_stock_trade` 回调获得但未写入持久化日志。长期运行后你无法知道策略的真实滑点成本。
+
+建议在 `on_stock_trade` 回调中，将 `traded_price` 和 `order_price` 的差值记录到日志，格式化为可查询的形式，每周做一次滑点统计，这是策略参数优化的基础数据。
+
+---
+
+### 模块八：系统资源监控
+
+**守则10：长期运行进程必须防范内存泄漏**
+
+你的系统存在两个潜在的内存增长点：
+
+第一，`clean_sectors_cache` 在盘前加载后全天驻留内存，板块成分股数据量较大，但固定不增长，可以接受。
+
+第二，日志系统的 `TimedRotatingFileHandler`，在Windows下存在已知问题：跨日轮转时若日志文件被其他进程（如Web监控）持有句柄，轮转会失败并静默累积到当前文件，长期运行后单文件可达数GB，拖慢程序。你的 `_rotate_old_log()` 前置归档机制是针对这个问题的正确解法，新策略必须沿用。
+
+**守则11：磁盘空间告警**
+
+阿里云服务器默认磁盘可能只有40GB，长期运行的量化程序会产生大量日志。建议在每日启动时检查 `data/` 和 `logs/` 目录的总大小，超过阈值时输出告警日志，提醒手动清理。
+
+---
+
+### 模块九：市场特殊状态处理
+
+**守则12：集合竞价期间（9:15-9:25）的行情数据不可用于任何信号计算**
+
+集合竞价期间Tick数据的 `lastPrice` 是撮合中间价，不是真实成交价，用于计算VWAP、量比、涨幅都是错误的。你的系统通过 `open_buy_time = 09:35:00` 规避了这个问题，新策略必须同样设置等待期。
+
+**守则13：节假日前最后一个交易日流动性下降**
+
+春节前最后一个交易日，A股成交量普遍萎缩40-60%，量比指标的历史基准（5日均量）在这天会严重高估当日量能，导致量比虚高。如果你的策略使用量比作为核心信号，节前最后一天建议手动关闭或调高量比门槛。这无法通过代码自动识别，属于运营层面的注意事项。
+
+---
+
+### 模块十：审计与对账
+
+**守则14：每日收盘后应做一次本地记录与券商账户的对账**
+
+你的 `trade_record.json` 中的 `bought` 列表，记录的是"今日发出过买入委托的代码"，不是"今日实际持仓的代码"。两者在废单、部分成交场景下会产生差异。
+
+建议在收盘后（15:01之后）做一次对账日志输出：
+
+```python
+# 收盘后对账日志（建议新增）
+local_bought = set(record['bought'])
+actual_held = {p.stock_code for p in positions if p.m_nVolume > 0}
+ghost_records = local_bought - actual_held  # 本地记录但实际无持仓
+untracked = actual_held - local_bought      # 实际持仓但本地无记录（手动建仓等）
+```
+
+这不需要自动处理，只需每日输出一次供你人工核查，是发现系统状态漂移的最早预警。
+
+---
+
+### 补充守则汇总表
+
+| 编号 | 守则名称 | 风险等级 | 是否可代码自动处理 |
+|---|---|---|---|
+| 1 | 除权除息TSL失效重建 | 高 | 可以 |
+| 2 | 除权后成本基准跳变保护 | 中 | 可以 |
+| 3 | 停牌股风控跳过 | 中 | 可以 |
+| 4 | 复牌首日不建仓 | 中 | 可以 |
+| 5 | 部分成交资金预算误差 | 低 | 视精度需求 |
+| 6 | 盘中出入金基准漂移 | 低 | 知道限制即可 |
+| 7 | 多实例竞态防护 | 高 | 已有BAT清场 |
+| 8 | 配置热加载局限性 | 低 | 知道限制即可 |
+| 9 | 滑点数据记录 | 低 | 建议记录 |
+| 10 | Windows日志句柄泄漏 | 中 | 已有前置归档 |
+| 11 | 磁盘空间告警 | 低 | 建议添加 |
+| 12 | 集合竞价数据污染 | 高 | 已有时间窗口保护 |
+| 13 | 节假日前流动性异常 | 低 | 运营层面注意 |
+| 14 | 收盘对账日志 | 中 | 建议添加 |
+
+其中**守则1（除权除息）**是你当前系统中唯一需要认真考虑补充的中高风险项，其余均属于知道边界、日常运营注意即可。

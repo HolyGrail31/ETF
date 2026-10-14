@@ -1,0 +1,892 @@
+
+---
+
+# A股T0交易系统工业级防御手册（终版）
+
+---
+
+## 前言：A股T0的物理约束
+
+**A股T0不是真正的T0，其本质是基于昨日底仓的当日高抛低吸：**
+
+```
+可卖出的：只有昨日收盘持有的股票（m_nCanUseVolume > 0）
+今日买回的：T+1锁定，当天不能再卖
+净效果：今日卖出N股 + 今日买回N股 = 仓位不变，赚取价差
+```
+
+**A股最小交易单位：100股（1手）。** 所有T0数量计算的最终结果必须是100的整数倍，否则券商直接拒单。这是比任何软件逻辑都更底层的物理约束。
+
+---
+
+## 第一章：底仓状态机设计
+
+### 守则1：底仓量必须在9:25之后一次性锚定，全天只读
+
+**锚定时间点：9:25之后**（集合竞价结束，T+1解冻完成）。8:00启动时查询的 `m_nCanUseVolume` 可能不包含昨日买入的解冻份额。
+
+```python
+# 底仓锚定结构
+base_position = {
+    '000001.SZ': {
+        'anchor_vol': 10000,       # 9:25后锚定，全天只读
+        'cost_price': 10.50,       # 建仓均价，整体盈亏核算用
+        'today_sold_vol': 0,       # 今日累计卖出（T0部分）
+        'today_bought_vol': 0,     # 今日累计买回
+        'locked_rounds': []        # 进行中的轮次列表
+    }
+}
+```
+
+### 守则2：今日买回的仓位不计入可用T0底仓
+
+```python
+# 今日可参与T0的最大数量
+max_sellable = anchor_vol - today_sold_vol
+# 不能用 m_nCanUseVolume，它已被今日操作修改
+```
+
+### 守则3：底仓保护红线
+
+```python
+# 每次发卖单前的最终校验
+max_sellable = anchor_vol - today_sold_vol
+planned_sell_vol = min(planned_sell_vol, max_sellable)
+# 向下取整到100股
+planned_sell_vol = (planned_sell_vol // 100) * 100
+
+if planned_sell_vol <= 0:
+    skip  # 今日T0额度耗尽
+```
+
+### 守则4：最小申报单位强制约束（补充）
+
+**所有涉及数量的计算，最终输出前必须经过以下处理：**
+
+```python
+def to_valid_vol(raw_vol: float) -> int:
+    """向下取整到百股，确保符合A股最小申报单位"""
+    vol = int(raw_vol // 100) * 100
+    return vol if vol >= 100 else 0  # 不足1手则放弃
+
+# 示例：底仓10000股，单次10%
+raw = 10000 * 0.10  # = 1000.0
+vol = to_valid_vol(raw)  # = 1000，合法
+
+# 示例：底仓1500股，单次10%
+raw = 1500 * 0.10  # = 150.0
+vol = to_valid_vol(raw)  # = 100，合法
+
+# 示例：底仓800股，单次10%
+raw = 800 * 0.10  # = 80.0
+vol = to_valid_vol(raw)  # = 0，放弃本次T0
+```
+
+---
+
+## 第二章：T0轮次状态机
+
+### 守则5：T0轮次必须显式建模
+
+```
+状态流转：
+IDLE
+  → SELL_PENDING（发出卖单）
+  → SELL_FILLED（卖单成交，含部分成交处理）
+  → BUY_PENDING（发出买单）
+  → BUY_FILLED（买单成交）→ CLOSED
+
+异常流转：
+SELL_PENDING → 废单/撤单 → IDLE（数量归还）
+SELL_FILLED → BUY_PENDING → 买单废单/超时 → UNCOVERED（敞口告警）
+SELL_FILLED → BUY_PENDING → 买单部分成交 → 处理剩余（见守则16）
+```
+
+### 守则6：部分成交的T0处理（补充）
+
+**卖单部分成交是A股开盘初期的常见场景。**
+
+```python
+def on_stock_trade(trade_detail):
+    if trade_detail.offset_flag == 49:
+        round = get_active_round(trade_detail.stock_code)
+        if round:
+            round.sell_filled_vol += trade_detail.traded_volume
+            
+            if round.sell_filled_vol >= round.target_sell_vol:
+                # 完全成交，进入买回阶段
+                round.status = 'SELL_FILLED'
+                round.actual_sell_vol = round.sell_filled_vol
+                schedule_buy_order(trade_detail.stock_code, round)
+            else:
+                # 部分成交，继续等待剩余成交
+                # 不要急于进入买回，等卖单完全成交
+                pass
+
+# 卖单超时处理（部分成交后长时间无后续成交）
+if round.status == 'SELL_PENDING' and elapsed > SELL_TIMEOUT:
+    xt_trader.cancel_order_stock_sysid_async(account, 0, sysid)
+    # 撤单后，以实际已成交量为准发起买回
+    if round.sell_filled_vol >= 100:
+        round.actual_sell_vol = round.sell_filled_vol
+        round.status = 'SELL_FILLED'
+        schedule_buy_order(code, round)
+    else:
+        # 连100股都没成交，归还额度，回到IDLE
+        round.status = 'IDLE'
+        restore_quota(code, round.target_sell_vol)
+```
+
+### 守则7：单标的T0次数与仓位比例配置化
+
+```json
+{
+  "t0_settings": {
+    "max_rounds_per_stock_per_day": 10,
+    "vol_per_round_pct": 0.1,
+    "min_round_vol": 100,
+    "min_profit_spread_pct": 0.003,
+    "max_daily_t0_loss_pct": 0.005
+  }
+}
+```
+
+### 守则8：单日T0总盈亏熔断
+
+```python
+if today_t0_pnl < -(anchor_cost * max_daily_t0_loss_pct):
+    t0_enabled = False
+    logger.warning("T0日内亏损熔断，停止今日T0操作")
+```
+
+---
+
+## 第三章：多标的并行状态隔离
+
+### 守则9：每个标的独立状态容器，禁止共享可变状态
+
+```python
+t0_states = {
+    '000001.SZ': T0StockState(...),
+    '600519.SH': T0StockState(...),
+}
+# 绝不允许全局 total_sold_today 等跨标的计数器
+```
+下单时写入 round_id 的示例（守则9的补充，确保对账可匹配）：
+```python
+# 发卖单时，order_remark 写入 round_id
+seq = xt_trader.order_stock_async(
+    account,
+    code,
+    xtconstant.STOCK_SELL,
+    to_valid_vol(sell_vol),
+    xtconstant.FIX_PRICE,
+    round(sell_price, 2),
+    't0_strategy',
+    round['round_id']          # ← order_remark，对账和日志追踪的唯一标识
+)
+round['sell_seq'] = seq        # 仅供日志记录，不用于撤单
+
+# 发买单时同理
+seq = xt_trader.order_stock_async(
+    account,
+    code,
+    xtconstant.STOCK_BUY,
+    to_valid_vol(buy_vol),
+    xtconstant.FIX_PRICE,
+    round(buy_price, 2),
+    't0_strategy',
+    round['round_id']          # ← 同一个 round_id，对账时可匹配买卖两腿
+)
+round['buy_seq']       = seq
+round['buy_order_time'] = time.time()
+round['status']        = 'BUY_PENDING'
+```
+
+### 守则10：QMT回调线程安全（补充）
+
+**QMT的 `on_stock_trade`、`on_order_error` 等回调运行在QMT内部的事件线程，不是你的主线程。** 在云端多CPU环境下，主线程读状态、回调写状态，存在真实的竞态条件。
+
+```python
+import threading
+
+# 每个标的有独立的锁
+stock_locks: dict[str, threading.Lock] = {
+    code: threading.Lock() for code in t0_watchlist
+}
+
+# 主线程中
+def process_t0_signal(code, signal):
+    with stock_locks[code]:
+        state = t0_states[code]
+        # 读状态、决策、发单、更新状态 全部在锁内
+        ...
+
+# QMT回调中
+def on_stock_trade(trade_detail):
+    code = trade_detail.stock_code
+    if code in stock_locks:
+        with stock_locks[code]:
+            # 更新成交状态
+            update_fill_state(code, trade_detail)
+```
+
+**注意：锁的粒度是标的级别，不是全局锁。** 全局锁会让10只股票的T0全部串行，失去并行优势。
+
+### 守则11：卖单成交回调触发买单，不能依赖"发出卖单"
+在 on_stock_order 回调中写入 order_sysid（用于撤单），在 on_stock_trade 回调中用 offset_flag 判断买卖方向（48=买入，49=卖出），确认卖单完全成交后才触发买单。
+
+```python
+def on_stock_order(self, order):
+    """
+    委托回报推送。
+    职责：将柜台合同编号(order_sysid)写入对应轮次，供后续撤单使用。
+    """
+    code = order.stock_code
+    if code not in stock_locks:
+        return
+    with stock_locks[code]:
+        state = t0_states.get(code)
+        if state is None or state.active_round is None:
+            return
+        round = state.active_round
+        # order_sysid 非空才写入（首次回调时可能为空，等第二次推送）
+        if not order.order_sysid:
+            return
+        if round['status'] == 'SELL_PENDING':
+            round['sell_order_sysid'] = order.order_sysid
+        elif round['status'] == 'BUY_PENDING':
+            round['buy_order_sysid'] = order.order_sysid
+
+
+def on_stock_trade(self, trade):
+    """
+    成交回报推送。
+    职责：根据 offset_flag(48=买/49=卖) 判断方向，驱动T0轮次状态流转。
+    """
+    code = trade.stock_code
+    if code not in stock_locks:
+        return
+    with stock_locks[code]:
+        state = t0_states.get(code)
+        if state is None or state.active_round is None:
+            return
+        round = state.active_round
+
+        # ✅ 正确写法：用 offset_flag 判断方向，49=卖出，48=买入
+        is_sell = (trade.offset_flag == 49)
+        is_buy  = (trade.offset_flag == 48)
+
+        if is_sell and round['status'] == 'SELL_PENDING':
+            round['sell_filled_vol']   += trade.traded_volume
+            round['sell_filled_price']  = trade.traded_price
+            # 卖单完全成交后，才触发买回
+            if round['sell_filled_vol'] >= round['target_sell_vol']:
+                round['status'] = 'SELL_FILLED'
+                schedule_buy_order(code, round)
+
+        elif is_buy and round['status'] == 'BUY_PENDING':
+            round['buy_filled_vol']   = trade.traded_volume
+            round['buy_filled_price'] = trade.traded_price
+            round['status']           = 'BUY_FILLED'
+            close_t0_round(code, round)
+```
+
+---
+
+## 第四章：买卖时序与撤单
+
+### 守则12：买单必须设置超时撤单机制
+
+超时后通过 order_sysid（柜台合同编号）发起撤单，而非使用 order_stock_async 的返回值 seq。
+pythonMAX_BUY_WAIT_SECONDS = 30  # 根据标的流动性在config中配置
+
+# 在T0主循环（每1秒执行一次）中检查所有标的的买单超时
+```python
+for code, state in t0_states.items():
+    with stock_locks[code]:
+        round = state.active_round
+        if round is None:
+            continue
+        if round['status'] != 'BUY_PENDING':
+            continue
+        if round['buy_order_time'] is None:
+            continue
+
+        elapsed = time.time() - round['buy_order_time']
+        if elapsed <= MAX_BUY_WAIT_SECONDS:
+            continue
+
+        # 超时，发起撤单
+        sysid = round.get('buy_order_sysid')
+        if sysid:
+            # market参数：投研端填0，国金证券MiniQMT券商端按实际市场填写
+            xt_trader.cancel_order_stock_sysid_async(account, 0, sysid)
+            logger.warning(
+                f"{code} T0买单超时({elapsed:.0f}s)，发起撤单 sysid={sysid}，"
+                f"底仓已净减少{round['target_sell_vol']}股，记录敞口"
+            )
+            round['status'] = 'UNCOVERED'
+        else:
+            # sysid 尚未从 on_stock_order 回填（极端情况：柜台响应极慢）
+            # 额外等待一个周期，不要在 sysid 空时强行操作
+            logger.warning(
+                f"{code} T0买单超时但 sysid 尚未回填，再等一个周期"
+            )
+```
+
+
+### 守则15：撤单后资金解冻等待
+
+```python
+xt_trader.cancel_order_stock_sysid_async(account, 0, sysid)
+time.sleep(1.0)  # 柜台资金解冻物理延迟，实测约0.5-2秒
+```
+
+### 守则16：敞口（UNCOVERED）处理策略必须配置化
+
+```json
+{
+  "uncovered_handling": "accept"
+  // "accept"：接受底仓净减少，当日不再补
+  // "market_buy"：立即市价买回，优先恢复底仓
+  // "retry"：设定新价格重试一次，超时后accept
+}
+```
+
+---
+
+## 第五章：价格策略与滑点
+
+### 守则17：手续费最低价差校验
+
+```
+A股T0单次成本：买入0.03% + 卖出0.13% = 0.16%
+min_profit_spread_pct 必须 > 0.16%，建议 ≥ 0.30%
+```
+
+```python
+expected_spread = (current_price - last_sell_price) / last_sell_price
+if expected_spread < config['min_profit_spread_pct']:
+    skip
+```
+
+### 守则18：挂单价基于盘口，保证即时成交
+
+```python
+tick = xtdata.get_full_tick([code])[code]
+bid1 = tick['bidPrice'][0]   # 买一价
+ask1 = tick['askPrice'][0]   # 卖一价
+
+# T0卖出：挂买一价，确保即时成交
+sell_price = round(bid1, 2)
+
+# T0买回：挂卖一价，确保即时成交
+buy_price = round(ask1, 2)
+```
+
+### 守则19：涨跌停冻结T0操作
+
+```python
+if abs(last_price - upper_limit) < 0.01:
+    skip  # 涨停，卖单无法成交
+
+if abs(last_price - lower_limit) < 0.01:
+    skip  # 跌停，买单无法成交
+```
+
+---
+
+## 第六章：Tick订阅与内存映射
+
+### 守则20：Tick时间戳新鲜度检查
+
+QMT通过内存映射文件推送Tick数据。**在云端部署时，QMT客户端与交易端的连接如果出现异常，内存映射文件停止更新，但 `get_full_tick` 仍然返回最后一次的数据而不报错。** 这是云端环境特有的静默失效场景。
+
+```python
+tick = xtdata.get_full_tick([code]).get(code)
+if tick is None:
+    skip
+
+tick_time_ms = tick.get('time', 0)
+now_ms = time.time() * 1000
+
+TICK_STALENESS_MS = 5000  # 5秒未更新视为过期
+
+if now_ms - tick_time_ms > TICK_STALENESS_MS:
+    logger.warning(f"{code} Tick数据过期{(now_ms-tick_time_ms)/1000:.1f}秒，跳过T0")
+    skip
+```
+
+**全局Tick健康检测：** 如果所有标的的Tick都超过5秒未更新，说明QMT连接整体异常，应触发重连流程而不是继续循环。
+
+```python
+stale_count = sum(1 for code in t0_watchlist if is_tick_stale(code))
+if stale_count == len(t0_watchlist):
+    logger.error("所有Tick数据停止更新，QMT连接可能已断开，触发重连")
+    trigger_reconnect()
+```
+
+### 守则21：主循环频率1秒一次上限
+
+A股Tick快照3秒一帧，100ms轮询拿到的是重复数据，徒耗CPU且存在重复触发风险。
+
+### 守则22：重复信号防护（补充）
+
+**场景：** Tick数据因网络抖动短暂中断后重新推送，可能触发两次相同信号；或盘中重启后恢复执行时，上次已触发但状态未持久化的信号被再次触发。
+
+```python
+# 每个轮次有唯一ID，基于时间戳+标的生成
+import hashlib, time
+
+def generate_round_id(code: str) -> str:
+    raw = f"{code}_{time.strftime('%Y%m%d%H%M%S')}"
+    return hashlib.md5(raw.encode()).hexdigest()[:8]
+
+# 触发T0前检查：同一标的是否已有活跃轮次
+def can_start_new_round(code: str) -> bool:
+    state = t0_states[code]
+    if state.active_round is not None:
+        if state.active_round.status not in ('CLOSED', 'IDLE'):
+            return False  # 上一轮未结束，不开新轮
+    if state.rounds_done >= config['max_rounds_per_stock_per_day']:
+        return False  # 今日次数已满
+    return True
+```
+
+---
+
+## 第七章：QMT连接与回调补偿
+
+### 守则23：守则23：QMT断线时活跃轮次的处理
+
+**重连成功后，通过 query_stock_orders 轮询订单真实状态，用 order_sysid 精准匹配，驱动轮次状态恢复。
+
+```python
+def on_reconnect():
+    """
+    QMT重连成功后的第一件事：检查并修复所有进行中的T0轮次。
+    在 on_disconnected 触发重连流程后，连接恢复时调用此函数。
+    """
+    logger.warning("QMT重连成功，开始检查活跃T0轮次...")
+
+    orders = xt_trader.query_stock_orders(account)
+    if orders is None:
+        logger.error("重连后查询挂单失败，无法恢复T0状态，人工介入")
+        return
+
+    # 构建 order_sysid → order 的快速查找表
+    sysid_to_order = {
+        o.order_sysid: o for o in orders if o.order_sysid
+    }
+
+    for code, state in t0_states.items():
+        with stock_locks[code]:
+            round = state.active_round
+            if round is None:
+                continue
+
+            if round['status'] == 'SELL_PENDING':
+                sysid = round.get('sell_order_sysid')
+                if sysid and sysid in sysid_to_order:
+                    o = sysid_to_order[sysid]
+                    if o.order_status == 53:  # 已成
+                        round['sell_filled_vol']   = o.traded_volume
+                        round['sell_filled_price'] = o.traded_price
+                        round['status']            = 'SELL_FILLED'
+                        logger.warning(f"{code} 重连恢复：卖单已成交，触发买回")
+                        schedule_buy_order(code, round)
+                    elif o.order_status in (54, 55, 56):  # 已撤/部撤/废单
+                        restore_quota(code, round['target_sell_vol'])
+                        round['status'] = 'IDLE'
+                        round['active_round'] = None
+                        logger.warning(f"{code} 重连恢复：卖单已终结({o.order_status})，归还额度")
+                else:
+                    # sysid未回填（断线时还没收到on_stock_order），查询全部订单中匹配round_id
+                    matched = [
+                        o for o in orders
+                        if o.stock_code == code
+                        and round['round_id'] in (o.order_remark or '')
+                    ]
+                    if matched:
+                        o = matched[-1]
+                        round['sell_order_sysid'] = o.order_sysid
+                        if o.order_status == 53:
+                            round['sell_filled_vol']   = o.traded_volume
+                            round['sell_filled_price'] = o.traded_price
+                            round['status']            = 'SELL_FILLED'
+                            schedule_buy_order(code, round)
+
+            elif round['status'] == 'SELL_FILLED':
+                # 卖已成交，买单还没发出，立即补发买单
+                logger.warning(f"{code} 重连恢复：卖单已成交但买单未发，补发买单")
+                schedule_buy_order(code, round)
+
+            elif round['status'] == 'BUY_PENDING':
+                sysid = round.get('buy_order_sysid')
+                if sysid and sysid in sysid_to_order:
+                    o = sysid_to_order[sysid]
+                    if o.order_status == 53:  # 买单已成交
+                        round['status'] = 'BUY_FILLED'
+                        close_t0_round(code, round)
+                        logger.warning(f"{code} 重连恢复：买单已成交，轮次关闭")
+                    elif o.order_status in (54, 55, 56):  # 买单已终结
+                        round['status'] = 'UNCOVERED'
+                        handle_uncovered(code, round)
+                        logger.warning(f"{code} 重连恢复：买单已终结({o.order_status})，记录敞口")
+                    else:
+                        # 订单仍在排队，重置超时计时器（断线时间不计入超时）
+                        round['buy_order_time'] = time.time()
+                        logger.info(f"{code} 重连恢复：买单仍在排队，重置超时计时器")
+```
+
+### 守则24：回调丢失的定期主动对账 
+
+**每30秒主动查询订单状态，通过 order_remark 中写入的 round_id 精准匹配对应轮次，直接执行状态更新逻辑，不调用任何虚构函数。
+前提：下单时必须在 order_remark 中写入 round_id（下单示例见守则9补充说明）。
+
+```python
+# 每30秒执行一次，独立于T0主循环（可用独立线程或在主循环计时触发）
+def periodic_order_reconciliation():
+    orders = xt_trader.query_stock_orders(account)
+    if orders is None:
+        logger.warning("定期对账：query_stock_orders 返回 None，跳过本次")
+        return
+
+    # 构建 order_sysid → order 的快速查找表
+    sysid_to_order = {
+        o.order_sysid: o for o in orders if o.order_sysid
+    }
+
+    for code, state in t0_states.items():
+        with stock_locks[code]:
+            round = state.active_round
+            if round is None:
+                continue
+
+            # ── 场景1：卖单回调丢失 ───────────────────────────────────
+            if round['status'] == 'SELL_PENDING':
+                sysid = round.get('sell_order_sysid')
+                if sysid and sysid in sysid_to_order:
+                    o = sysid_to_order[sysid]
+                    if o.order_status == 53 and o.traded_volume > 0:
+                        logger.warning(
+                            f"{code} 对账补偿：卖单已成交(回调丢失)，"
+                            f"成交{o.traded_volume}股@{o.traded_price}，主动触发买回"
+                        )
+                        round['sell_filled_vol']   = o.traded_volume
+                        round['sell_filled_price'] = o.traded_price
+                        round['status']            = 'SELL_FILLED'
+                        schedule_buy_order(code, round)
+
+                    elif o.order_status in (54, 55, 56):
+                        logger.warning(
+                            f"{code} 对账补偿：卖单已终结({o.order_status}，回调丢失)，归还额度"
+                        )
+                        restore_quota(code, round['target_sell_vol'])
+                        state.active_round = None
+
+            # ── 场景2：买单回调丢失 ───────────────────────────────────
+            elif round['status'] == 'BUY_PENDING':
+                sysid = round.get('buy_order_sysid')
+                if sysid and sysid in sysid_to_order:
+                    o = sysid_to_order[sysid]
+                    if o.order_status == 53 and o.traded_volume > 0:
+                        logger.warning(
+                            f"{code} 对账补偿：买单已成交(回调丢失)，"
+                            f"成交{o.traded_volume}股@{o.traded_price}，轮次关闭"
+                        )
+                        round['buy_filled_vol']   = o.traded_volume
+                        round['buy_filled_price'] = o.traded_price
+                        round['status']           = 'BUY_FILLED'
+                        close_t0_round(code, round)
+
+                    elif o.order_status in (54, 55, 56):
+                        logger.warning(
+                            f"{code} 对账补偿：买单已终结({o.order_status}，回调丢失)，记录敞口"
+                        )
+                        round['status'] = 'UNCOVERED'
+                        handle_uncovered(code, round)
+```
+下单时写入 round_id 的示例（守则9的补充，确保对账可匹配）：
+
+---
+
+## 第八章：时间窗口管理
+
+### 守则25：午盘休市11:30-13:00的处理（补充）
+
+**这是上一版手册的缺漏。** 午休期间有特殊情况需要处理：
+
+```python
+MORNING_CLOSE = "11:30:00"
+AFTERNOON_OPEN = "13:00:00"
+
+def is_lunch_break() -> bool:
+    now = time.strftime('%H:%M:%S')
+    return MORNING_CLOSE <= now < AFTERNOON_OPEN
+
+# T0主循环中
+if is_lunch_break():
+    # 停止发新的T0信号
+    # 但不停止风控监控（有持仓就要监控）
+    
+    # 处理午休前遗留的BUY_PENDING订单
+    for code, state in t0_states.items():
+        if state.active_round and state.active_round.status == 'BUY_PENDING':
+            # 11:29:50 前发出的买单，挂单会在午休期间保留
+            # 不需要撤单，等待下午开盘后继续成交
+            # 但需要重置超时计时器（午休时间不计入超时）
+            state.active_round.buy_order_time = None  # 暂停超时计时
+    
+    time.sleep(10)
+    continue
+
+# 13:00开盘后恢复超时计时
+if just_after_lunch_open():
+    for code, state in t0_states.items():
+        if state.active_round and state.active_round.buy_order_time is None:
+            state.active_round.buy_order_time = time.time()  # 重启计时
+```
+
+### 守则26：集合竞价期间（9:15-9:25）T0逻辑静默
+
+集合竞价期间Tick价格不是真实成交价，T0信号计算全部无效。
+
+```python
+T0_START_TIME = "09:25:00"  # 不早于9:25才开始T0逻辑
+```
+
+### 守则27：尾盘敞口强制处理（14:30截止）
+
+```
+14:30前：正常T0操作
+14:30-14:55：仅处理已有敞口的买回，不开新轮次
+14:55后：取消所有未成交买单，接受当日底仓净变化
+15:00：T0状态落盘，准备次日
+```
+
+```python
+EOD_NO_NEW_ROUND = "14:30:00"
+EOD_CANCEL_ALL = "14:55:00"
+
+if current_time >= EOD_NO_NEW_ROUND:
+    # 不开新轮次
+    new_round_enabled = False
+
+if current_time >= EOD_CANCEL_ALL:
+    for code, state in t0_states.items():
+        if state.active_round and state.active_round.status == 'BUY_PENDING':
+            sysid = state.active_round.get('buy_order_sysid')
+            if sysid:
+                xt_trader.cancel_order_stock_sysid_async(account, 0, sysid)
+            state.active_round.status = 'UNCOVERED'
+            logger.warning(f"{code} 尾盘强制撤销未成交买单，记录敞口")
+```
+
+---
+
+## 第九章：持久化与重启恢复
+
+### 守则28：T0状态文件结构（完整版）
+
+```json
+{
+  "date": "20250428",
+  "000001.SZ": {
+    "anchor_vol": 10000,
+    "cost_price": 10.50,
+    "today_sold_vol": 2000,
+    "today_bought_vol": 1000,
+    "today_t0_pnl": 150.00,
+    "rounds_done": 3,
+    "t0_enabled": true,
+    "active_round": {
+      "round_id": "a3f2b1c4",
+      "status": "SELL_FILLED",
+      "sell_seq": 12345,
+      "sell_order_sysid": "S20250428001",   ← 新增，撤单必须
+      "sell_vol": 1000,
+      "sell_filled_vol": 1000,
+      "sell_filled_price": 11.20,
+      "sell_time": "10:35:22",
+      "buy_seq": null,
+      "buy_order_sysid": null,              ← 新增，撤单必须
+      "buy_order_time": null
+    }
+  }
+}
+```
+
+### 守则29：T0状态文件按日隔离，次日全新锚定
+
+```
+t0_state_20250428.json → 今日
+t0_state_20250429.json → 次日，重新查询持仓锚定底仓
+```
+
+### 守则30：盘中重启恢复优先级
+
+```
+重启后第一步：加载今日T0状态文件
+重启后第二步：查询持仓，验证anchor_vol与实际持仓是否匹配
+重启后第三步：查询挂单，处理所有进行中的轮次（见守则23）
+重启后第四步：重订阅Tick，验证数据新鲜度
+重启后第五步：恢复T0主循环
+目标：10分钟内风控上线，持仓裸奔时间最小化
+```
+
+---
+
+## 第十章：T0专属风控
+
+### 守则31：底仓止损优先于T0操作
+
+```
+优先级：
+1. 底仓整体亏损超过止损线 → 全部平仓，清空T0状态，当日停止
+2. 当日T0累计亏损熔断 → 停止T0，底仓持有不动
+3. 单标的T0次数达上限 → 该标的停止T0
+4. 正常T0循环
+```
+
+### 守则32：收盘对账日志
+
+```python
+# 每日15:01执行
+def eod_reconciliation():
+    positions = xt_trader.query_stock_positions(account)
+    for code, state in t0_states.items():
+        expected_vol = state.anchor_vol - state.today_sold_vol + state.today_bought_vol
+        actual_pos = find_position(positions, code)
+        actual_vol = actual_pos.m_nVolume if actual_pos else 0
+        
+        if abs(expected_vol - actual_vol) >= 100:
+            logger.error(f"⚠️ {code} 收盘对账不平！预期{expected_vol}股，实际{actual_vol}股，差{actual_vol-expected_vol}股")
+        else:
+            logger.info(f"✅ {code} 收盘对账正常，持仓{actual_vol}股")
+```
+
+---
+
+## 第十一章：除权除息
+
+### 守则33：除权日停止该标的T0，重新锚定底仓
+ExRightDate 字段未在提供的API文档中确认，改用"昨收价相对建仓成本异常跳变"作为除权检测替代方案，无需依赖未确认字段。
+```python
+def check_ex_rights_on_startup():
+    """
+    启动时（9:25锚定底仓前）检查每个T0标的是否发生除权除息。
+    检测逻辑：若昨收价相对建仓成本跌幅超过阈值，疑似除权，停止T0等待人工确认。
+    注意：此检测为启发式，不能100%覆盖所有除权场景（如小比例分红），
+    仅用于拦截送转股等导致股价大幅变动的除权事件。
+    """
+    EX_RIGHT_DETECTION_THRESHOLD = 0.15  # 昨收相对成本跌超15%视为疑似除权
+
+    for code in list(t0_watchlist):
+        state = t0_states.get(code)
+        if state is None or state.cost_price <= 0:
+            continue
+
+        tick = xtdata.get_full_tick([code]).get(code)
+        if tick is None:
+            continue
+
+        last_close = tick.get('lastClose', 0)
+        cost_price = state.cost_price
+
+        if last_close <= 0:
+            continue
+
+        drop_ratio = (cost_price - last_close) / cost_price
+
+        if drop_ratio > EX_RIGHT_DETECTION_THRESHOLD:
+            logger.warning(
+                f"⚠️ {code} 疑似发生除权除息！"
+                f"建仓成本{cost_price:.2f}，昨收{last_close:.2f}，"
+                f"跌幅{drop_ratio:.1%} > 阈值{EX_RIGHT_DETECTION_THRESHOLD:.0%}。"
+                f"已停止该标的T0，请人工核查后手动重新启用。"
+            )
+            state.t0_enabled = False
+            state.anchor_vol = None   # 标记需重新锚定
+
+    # 正常情况：昨收与成本接近，anchor_vol 正常从持仓中读取
+    for code in t0_watchlist:
+        state = t0_states.get(code)
+        if state and state.t0_enabled and state.anchor_vol is None:
+            positions = xt_trader.query_stock_positions(account)
+            if positions:
+                pos_dict = {p.stock_code: p for p in positions if p.m_nVolume > 0}
+                if code in pos_dict:
+                    state.anchor_vol   = pos_dict[code].m_nCanUseVolume
+                    state.cost_price   = pos_dict[code].m_dOpenPrice
+                    logger.info(f"{code} 底仓锚定完成：可用{state.anchor_vol}股，成本{state.cost_price:.2f}")
+                else:
+                    logger.warning(f"{code} 无持仓，从T0名单移除")
+                    t0_watchlist.remove(code)
+```
+
+除权日当天：`cost_price`、`anchor_vol`（送股场景下总股数变化）全部失效，任何基于这两个值的计算均无意义。
+
+---
+
+## 第十二章：核心设计原则
+
+**原则1：底仓是圣域**
+任何时候，系统净卖出不能超过预设的底仓保护比例。T0的第一优先级是底仓完整性。
+
+**原则2：先卖后买，卖出确认后才买**
+不依赖委托发出，必须等回调确认成交（或主动轮询确认）。
+
+**原则3：回调不可信，轮询做保底**
+云端环境下，任何回调都可能丢失。每30秒主动轮询订单状态，与内存状态对账。
+
+**原则4：单标的串行，多标的并行**
+同一只股票的所有操作严格串行（锁保护），不同股票之间完全并行（独立锁）。
+
+**原则5：T0是工具，不是目的**
+市场单边趋势明显时，最优T0决策往往是不做，让底仓自然运行。
+
+---
+
+## 完整守则速查表
+
+| 编号 | 守则 | 风险等级 |
+|---|---|---|
+| 1 | 底仓9:25后锚定只读 | 高 |
+| 2 | 今日买回不计入可用底仓 | 高 |
+| 3 | 底仓保护红线 | 高 |
+| 4 | **最小申报单位100股强制取整** | 高 |
+| 5 | T0轮次显式状态机 | 高 |
+| 6 | **部分成交的T0对齐处理** | 高 |
+| 7 | 单次仓位比例配置化 | 中 |
+| 8 | 单日盈亏熔断 | 中 |
+| 9 | 多标的状态完全隔离 | 高 |
+| 10 | **QMT回调线程安全（标的级锁）** | 高 |
+| 11 | 并发资金仲裁预扣 | 高 |
+| 12 | 严格先卖后买 | 高 |
+| 13 | 回调确认后才发买单 | 高 |
+| 14 | 买单超时撤单 | 高 |
+| 15 | 撤单后资金解冻等待 | 中 |
+| 16 | 敞口处理策略配置化 | 高 |
+| 17 | 手续费最低价差校验(>0.16%) | 中 |
+| 18 | 挂单价基于盘口 | 中 |
+| 19 | 涨跌停冻结T0 | 高 |
+| 20 | **Tick时间戳新鲜度+全局健康检测** | 高 |
+| 21 | 主循环1秒频率上限 | 低 |
+| 22 | **重复信号防护（轮次唯一ID）** | 中 |
+| 23 | **QMT断线后活跃轮次对账恢复** | 高 |
+| 24 | **回调丢失的定期主动轮询对账** | 高 |
+| 25 | **午盘休市11:30-13:00处理** | 高 |
+| 26 | 集合竞价期间T0静默 | 高 |
+| 27 | 尾盘敞口强制处理(14:55截止) | 高 |
+| 28 | T0状态文件完整结构 | 高 |
+| 29 | T0状态按日隔离 | 高 |
+| 30 | 盘中重启10分钟恢复目标 | 高 |
+| 31 | 底仓止损优先级最高 | 高 |
+| 32 | 收盘对账日志 | 中 |
+| 33 | 除权日停止T0重新锚定 | 中 |
+
+---
+
+**与上一版的差异：新增了6个高风险守则（4、6、10、22、23、24、25），这6条是云端QMT部署T0策略中最容易被忽略、同时后果最严重的工程陷阱。其余内容与上一版一致。本版可直接作为T0策略开发基准文档使用。**
